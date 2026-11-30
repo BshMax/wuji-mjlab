@@ -16,6 +16,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from contextlib import ExitStack
@@ -408,6 +409,12 @@ def main() -> int:
                   help="Max preview window redraw rate in Hz (0 redraws every frame; default 30 so preview does not bottleneck detection)")
   ap.add_argument("--no-single-tag-fallback", action="store_true",
                   help="Disable guarded single-tag continuity fallback during brief finger occlusions")
+  ap.add_argument("--no-dynamic-roi", action="store_true",
+                  help="Disable dynamic pen-tracking ROI (always scan the full outer fast_roi)")
+  ap.add_argument("--no-fast-thresh", action="store_true",
+                  help="Disable fast 3-pass ArUco thresholding (always run all 6 threshold passes)")
+  ap.add_argument("--dynamic-roi-pad", type=int, default=110,
+                  help="Pixel margin around projected pen tags for the dynamic tracking ROI (default 110)")
   ap.add_argument("--tag-layout", help="pen tag JSON; default: config/pen_tags.json (1x2, 250 mm)")
   ap.add_argument("--min-faces", type=int, default=1,
                   help="refuse poses spanning fewer cube faces than this "
@@ -437,6 +444,8 @@ def main() -> int:
     ap.error("--gain must be finite and nonnegative")
   if not np.isfinite(args.preview_hz) or args.preview_hz < 0:
     ap.error("--preview-hz must be finite and nonnegative")
+  if args.dynamic_roi_pad < 0:
+    ap.error("--dynamic-roi-pad must be nonnegative")
   if args.world_frames < 1:
     ap.error("--world-frames must be positive")
   if args.segment_seconds < 0 or not np.isfinite(args.segment_seconds):
@@ -505,9 +514,14 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
              else (get_camera_matrix(cfg), get_dist_coeffs(cfg)))
   est = PenPoseEstimator(
       K, dist, layout=PenTagLayout(args.tag_layout), min_tags=2,
-      single_tag_fallback=not getattr(args, "no_single_tag_fallback", False))
+      single_tag_fallback=not getattr(args, "no_single_tag_fallback", False),
+      dynamic_roi=not getattr(args, "no_dynamic_roi", False),
+      dynamic_roi_pad_px=int(getattr(args, "dynamic_roi_pad", 110)),
+      fast_thresh=not getattr(args, "no_fast_thresh", False))
   est.batch_border_check = True
   if args.detect_only:
+    est.dynamic_roi = False
+    est.fast_thresh = False
     if getattr(args, 'stereo', False):
       from lib.stereo_tag_preview import run_stereo_preview
       frames = _source_frames(args, cfg, K, dist, est.layout, camera)
@@ -525,15 +539,12 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
   ctx = zmq.Context.instance()
   pub = ctx.socket(zmq.PUB)
   pub.bind(f"tcp://*:{args.port}")
-  video_pub = None
+  video_worker = None
   next_video_pub = 0.0
   video_pub_port = int(getattr(args, "video_pub_port", 5567) or 0)
   if video_pub_port > 0:
-    video_pub = ctx.socket(zmq.PUB)
-    video_pub.setsockopt(zmq.SNDHWM, 2)
-    video_pub.setsockopt(zmq.LINGER, 0)
-    video_pub.bind(f"tcp://*:{video_pub_port}")
-    print(f"[pen observer] streaming 30Hz JPEG video on :{video_pub_port}")
+    video_worker = _AsyncVideoPublisher(video_pub_port, quality=85)
+    print(f"[pen observer] streaming 30Hz JPEG video on :{video_pub_port} (async)")
   print(f"[pen observer] source={args.source} publishing on :{args.port}")
   print(f"[pen observer] {len(est.layout)} tags, {est.layout.dictionary_name}, "
         f"inverted={est.layout.inverted}, size={est.layout.tag_size * 1000:.2f} mm")
@@ -541,6 +552,8 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
         f"exposed shaft={est.layout.shaft_half_length * 2000:.1f} mm")
   print(f"[pen observer] raw PnP; single-tag continuity fallback="
         f"{'ON' if est.single_tag_fallback else 'OFF'}; "
+        f"dynamic_roi={'ON' if est.dynamic_roi else 'OFF'}(pad={est.dynamic_roi_pad_px}px); "
+        f"fast_thresh={'ON' if est.fast_thresh else 'OFF'}; "
         f"preview_hz={'full' if preview_hz <= 0 else f'{preview_hz:g}'}")
   print("[pen observer] visibility checks enabled; planar candidates use continuity only for similar pixel errors")
   if recorder is not None:
@@ -661,7 +674,7 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
       span = frame_now - frame_times[0]
       observer_fps = (len(frame_times) - 1) / span if span > 0 else None
 
-      need_video = video_pub is not None and frame_now >= next_video_pub
+      need_video = video_worker is not None and frame_now >= next_video_pub
       need_preview = (
           args.preview and (
               not preview_initialized
@@ -740,6 +753,10 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
             cv2.putText(vis, cal, (10, vis.shape[0] - 110),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 0), 1)
         selector.draw(vis, detection_roi)
+        track_roi = getattr(est, "last_track_roi", None)
+        if track_roi is not None:
+          tx, ty, tw, th = track_roi
+          cv2.rectangle(vis, (tx, ty), (tx + tw, ty + th), (255, 255, 0), 1)
         cv2.putText(vis, 'RAW PnP', (10, vis.shape[0]-38), cv2.FONT_HERSHEY_SIMPLEX,
                     .5, (255, 200, 0), 1)
         stats = f"Observer FPS: {observer_fps:.1f}" if observer_fps is not None else "Observer FPS: --"
@@ -822,20 +839,7 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
 
       if need_video:
         next_video_pub = frame_now + (1.0 / 30.0)
-        src_bgr = vis if vis is not None else cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        h0, w0 = src_bgr.shape[:2]
-        scale = min(640.0 / w0, 480.0 / h0)
-        rw, rh = max(2, int(round(w0 * scale))), max(2, int(round(h0 * scale)))
-        resized = cv2.resize(src_bgr, (rw, rh), interpolation=cv2.INTER_AREA)
-        canvas = np.zeros((480, 640, 3), dtype=np.uint8)
-        y0, x0 = (480 - rh) // 2, (640 - rw) // 2
-        canvas[y0:y0 + rh, x0:x0 + rw] = resized
-        ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        if ok_enc:
-          try:
-            video_pub.send_multipart([f"{time.time():.6f}".encode("ascii"), buf.tobytes()], flags=zmq.NOBLOCK)
-          except zmq.Again:
-            pass
+        video_worker.submit(time.time(), vis if vis is not None else gray.copy())
 
       phase_ms['preview'] += (time.perf_counter() - preview_start) * 1000.
       now = time.monotonic()
@@ -844,6 +848,7 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
               f"({n / (now - t_report):.1f} FPS), "
               f"({100.0 * ok_n / max(1, n):.0f}%), "
               f"1tag={getattr(est, 'single_tag_solves', 0)}, "
+              f"dyn-roi={getattr(est, 'dynamic_roi_hits', 0)}/{getattr(est, 'dynamic_roi_fallbacks', 0)}, "
               f"reproj-rejects={est.rejected_reproj}, "
               f"visibility-rejects={getattr(est, 'rejected_visibility', 0)}, "
               f"appearance-rejects={getattr(est, 'rejected_appearance', 0)}, "
@@ -875,6 +880,7 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
     # nothing about whether anything was ever detected.
     print(f"[pen observer] final: {total_n} frames, {total_ok} poses, "
           f"1tag={getattr(est, 'single_tag_solves', 0)}, "
+          f"dyn-roi={getattr(est, 'dynamic_roi_hits', 0)}/{getattr(est, 'dynamic_roi_fallbacks', 0)}, "
           f"contour-fallbacks={getattr(est, 'contour_fallbacks', 0)}, "
           f"reproj-rejects={est.rejected_reproj}, "
           f"visibility-rejects={getattr(est, 'rejected_visibility', 0)}, "
@@ -889,8 +895,8 @@ def _run_observer(args, cfg, config_file, camera=None, diagnostics=None, recorde
     if hasattr(frames, "close"):
       frames.close()
     pub.close(linger=0)
-    if video_pub is not None:
-      video_pub.close(linger=0)
+    if video_worker is not None:
+      video_worker.close()
     if args.preview:
       cv2.destroyAllWindows()
   return 0
@@ -911,6 +917,88 @@ def _source_frames(args, cfg, K, dist, layout, camera=None):
   else:
     return _camera_frames(cfg)
 
+
+
+class _AsyncVideoPublisher:
+  """Background 1-slot JPEG resize/encode/ZMQ-PUB worker.
+
+  Keeps video streaming completely off the main pose loop. Because ZMQ sockets
+  are not thread-safe across threads, the worker thread owns socket bind, send,
+  and close.
+  """
+
+  def __init__(self, port: int, quality: int = 85):
+    self._port = int(port)
+    self._quality = int(quality)
+    self._cond = threading.Condition()
+    self._pending: tuple[float, np.ndarray] | None = None
+    self._stop = False
+    self._ready = threading.Event()
+    self._bind_error: BaseException | None = None
+    self._thread = threading.Thread(
+        target=self._run, name="pen-video-pub", daemon=True)
+    self._thread.start()
+    self._ready.wait(timeout=5.0)
+    if self._bind_error is not None:
+      raise self._bind_error
+
+  def submit(self, ts: float, frame: np.ndarray) -> None:
+    with self._cond:
+      if self._stop:
+        return
+      self._pending = (float(ts), frame)
+      self._cond.notify()
+
+  def close(self) -> None:
+    with self._cond:
+      self._stop = True
+      self._pending = None
+      self._cond.notify_all()
+    self._thread.join(timeout=2.0)
+
+  def _run(self) -> None:
+    import cv2
+    ctx = zmq.Context.instance()
+    sock = ctx.socket(zmq.PUB)
+    try:
+      sock.setsockopt(zmq.SNDHWM, 2)
+      sock.setsockopt(zmq.LINGER, 0)
+      sock.bind(f"tcp://*:{self._port}")
+    except BaseException as exc:
+      self._bind_error = exc
+      sock.close(linger=0)
+      self._ready.set()
+      return
+    self._ready.set()
+    canvas = np.zeros((480, 640, 3), dtype=np.uint8)
+    enc_params = [int(cv2.IMWRITE_JPEG_QUALITY), self._quality]
+    try:
+      while True:
+        with self._cond:
+          while self._pending is None and not self._stop:
+            self._cond.wait()
+          if self._stop:
+            break
+          ts, img = self._pending
+          self._pending = None
+        src_bgr = (cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                   if img.ndim == 2 else img)
+        h0, w0 = src_bgr.shape[:2]
+        scale = min(640.0 / w0, 480.0 / h0)
+        rw, rh = max(2, int(round(w0 * scale))), max(2, int(round(h0 * scale)))
+        resized = cv2.resize(src_bgr, (rw, rh), interpolation=cv2.INTER_AREA)
+        canvas.fill(0)
+        y0, x0 = (480 - rh) // 2, (640 - rw) // 2
+        canvas[y0:y0 + rh, x0:x0 + rw] = resized
+        ok_enc, buf = cv2.imencode(".jpg", canvas, enc_params)
+        if ok_enc:
+          try:
+            sock.send_multipart(
+                [f"{ts:.6f}".encode("ascii"), buf.tobytes()], flags=zmq.NOBLOCK)
+          except zmq.Again:
+            pass
+    finally:
+      sock.close(linger=0)
 
 
 class SegmentRecorder:

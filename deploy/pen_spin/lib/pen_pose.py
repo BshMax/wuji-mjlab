@@ -115,7 +115,10 @@ class PenPoseEstimator:
                  single_tag_max_rot_deg: float = 25.0,
                  single_tag_max_trans_m: float = 0.035,
                  single_tag_max_missed: int = 3,
-                 single_tag_max_streak: int = 5):
+                 single_tag_max_streak: int = 5,
+                 dynamic_roi: bool = False,
+                 dynamic_roi_pad_px: int = 110,
+                 fast_thresh: bool = False):
         self.layout = layout or PenTagLayout()
         self.K = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
         self.dist = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
@@ -127,6 +130,13 @@ class PenPoseEstimator:
         self.single_tag_max_trans_m = float(single_tag_max_trans_m)
         self.single_tag_max_missed = int(single_tag_max_missed)
         self.single_tag_max_streak = int(single_tag_max_streak)
+        self.dynamic_roi = bool(dynamic_roi)
+        self.dynamic_roi_pad_px = int(dynamic_roi_pad_px)
+        self.fast_thresh = bool(fast_thresh)
+        self._all_tag_pts_3d = (
+            np.concatenate(list(self.layout.corners.values()), axis=0).astype(np.float64)
+            if self.layout.corners else np.zeros((0, 3), dtype=np.float64)
+        )
 
         params = cv2.aruco.DetectorParameters()
         # The physical tags can be small, oblique, and close to the image edge.
@@ -152,6 +162,14 @@ class PenPoseEstimator:
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_CONTOUR
         self._detector = cv2.aruco.ArucoDetector(
             self.layout.dictionary, params)
+        # Fast 3-pass detector tuned to 20-50 px pen tags (9, 19, 29); falls
+        # back to the full 6-pass detector on the same frame if < min_tags found.
+        fast_params = self._detector.getDetectorParameters()
+        fast_params.adaptiveThreshWinSizeMin = 9
+        fast_params.adaptiveThreshWinSizeMax = 29
+        fast_params.adaptiveThreshWinSizeStep = 10
+        self._fast_detector = cv2.aruco.ArucoDetector(
+            self.layout.dictionary, fast_params)
         fallback_params = self._detector.getDetectorParameters()
         fallback_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self._contour_fallback = cv2.aruco.ArucoDetector(
@@ -172,6 +190,9 @@ class PenPoseEstimator:
         self.consensus_full = 0
         self.rejected_appearance = 0
         self.single_tag_solves = 0
+        self.dynamic_roi_hits = 0
+        self.dynamic_roi_fallbacks = 0
+        self.last_track_roi: tuple[int, int, int, int] | None = None
         self.last_inlier_indices: tuple[int, ...] = ()
         self._missed = 0
         self._single_tag_streak = 0
@@ -179,12 +200,52 @@ class PenPoseEstimator:
         self.last_rejected_quads = []
         self.batch_border_check = False
 
-    def detect(self, gray: np.ndarray, roi=None):
+    def _projected_tracking_roi(
+        self, shape: tuple[int, int], outer_roi: tuple[int, int, int, int] | None
+    ) -> tuple[int, int, int, int] | None:
+        """Compute a padded pixel bbox around the last pen pose, clipped to outer_roi."""
+        if (not self.dynamic_roi
+                or self.collect_rejected
+                or self._last_rvec is None
+                or self._last_tvec is None
+                or self._missed > 2
+                or len(self._all_tag_pts_3d) == 0):
+            return None
+        H, W = shape[:2]
+        ox, oy, ow, oh = outer_roi if outer_roi is not None else (0, 0, W, H)
+        ox0, oy0 = max(0, int(ox)), max(0, int(oy))
+        ox1, oy1 = min(W, ox0 + int(ow)), min(H, oy0 + int(oh))
+        if ox1 <= ox0 or oy1 <= oy0:
+            return None
+        try:
+            proj, _ = cv2.projectPoints(
+                self._all_tag_pts_3d, self._last_rvec, self._last_tvec, self.K, self.dist
+            )
+        except cv2.error:
+            return None
+        pts = proj.reshape(-1, 2)
+        if not np.all(np.isfinite(pts)):
+            return None
+        pad = self.dynamic_roi_pad_px * (1 + self._missed)
+        x0 = max(ox0, int(np.floor(pts[:, 0].min())) - pad)
+        y0 = max(oy0, int(np.floor(pts[:, 1].min())) - pad)
+        x1 = min(ox1, int(np.ceil(pts[:, 0].max())) + pad)
+        y1 = min(oy1, int(np.ceil(pts[:, 1].max())) + pad)
+        tw, th = x1 - x0, y1 - y0
+        if tw < 64 or th < 64:
+            return None
+        outer_area = max(1, (ox1 - ox0) * (oy1 - oy0))
+        if tw * th >= 0.75 * outer_area:
+            return None
+        return (x0, y0, tw, th)
+
+    def _detect_with(self, gray: np.ndarray, roi=None, *, fast: bool = False):
         """Return tags in ROI, with corner coordinates in the original frame."""
         x, y, width, height = roi if roi is not None else (0, 0, gray.shape[1], gray.shape[0])
         image = np.ascontiguousarray(gray[y:y + height, x:x + width])
+        detector = self._fast_detector if (fast and not self.collect_rejected) else self._detector
         try:
-            corners, ids, rejected = self._detector.detectMarkers(image)
+            corners, ids, rejected = detector.detectMarkers(image)
         except cv2.error as exc:
             # OpenCV 5 contour refinement can assert on a degenerate edge.
             # Retry only that failure and only this frame; all border, ID,
@@ -215,6 +276,10 @@ class PenPoseEstimator:
             keep_ids = [tid for tid, ok in zip(keep_ids, mask, strict=True) if ok]
             keep_px = [quad for quad, ok in zip(keep_px, mask, strict=True) if ok]
         return keep_ids, keep_px
+
+    def detect(self, gray: np.ndarray, roi=None):
+        """Return tags in ROI, with corner coordinates in the original frame."""
+        return self._detect_with(gray, roi, fast=False)
 
     def _source_border_mask(self, gray, quads, ids):
         """Vectorized identical predicate to _source_border_matches (opt-in)."""
@@ -452,27 +517,16 @@ class PenPoseEstimator:
                        tag_ids=(best_tid,), reproj_px=err,
                        coplanar=True, ambiguous=False)
 
-    def estimate(self, gray: np.ndarray, roi=None) -> PenPose | None:
-        """Choose a reprojection-consistent, physically visible rigid-body pose."""
-        self.last_rejection = ""
+    def _solve_from_detections(self, ids, quads, *, allow_single_tag: bool = True) -> tuple[PenPose | None, str]:
+        """Solve PnP from detected tags without mutating _missed on failure."""
         self.last_ignored_ids = ()
         self.last_inlier_indices = ()
-        detect_start = time.perf_counter()
-        ids, quads = self.detect(gray) if roi is None else self.detect(gray, roi)
-        self.last_detect_ms = (time.perf_counter() - detect_start) * 1000.0
-        # Keep every detection in this frame, including markers later rejected by
-        # PnP, so the preview can reuse them directly.
-        self.last_detection = (ids, quads)
         if len(ids) < self.min_tags:
-            if ids:
+            if allow_single_tag and ids:
                 fallback = self._single_tag_continuity_solve(ids, quads)
                 if fallback is not None:
-                    return fallback
-            self.last_rejection = "not enough tags"
-            self._missed += 1
-            if self._missed > 12:
-                self.reset()
-            return None
+                    return fallback, ""
+            return None, "not enough tags"
         inlier_indices = tuple(range(len(ids)))
         visible, failures, coplanar = self._fit(ids, quads)
         if not visible or visible[0][0] > self.max_reproj_px:
@@ -483,18 +537,15 @@ class PenPoseEstimator:
                 self.last_ignored_ids = tuple(t for i, t in enumerate(ids) if i not in indices)
                 ids = [ids[i] for i in indices]
         if not visible or visible[0][0] > self.max_reproj_px:
-            fallback = self._single_tag_continuity_solve(ids, quads)
-            if fallback is not None:
-                return fallback
+            if allow_single_tag:
+                fallback = self._single_tag_continuity_solve(ids, quads)
+                if fallback is not None:
+                    return fallback, ""
             if not visible:
-                self.last_rejection = failures[0] if failures else "PnP failed"
-            else:
+                return None, (failures[0] if failures else "PnP failed")
+            if allow_single_tag:
                 self.rejected_reproj += 1
-                self.last_rejection = f"reprojection {visible[0][0]:.1f}px"
-            self._missed += 1
-            if self._missed > 12:
-                self.reset()
-            return None
+            return None, f"reprojection {visible[0][0]:.1f}px"
         best = visible[0]
         self._missed = 0
         self._single_tag_streak = 0
@@ -523,11 +574,58 @@ class PenPoseEstimator:
                        quat=quat_from_matrix(rotation),
                        rvec=rvec.reshape(3).copy(), tvec=tvec.reshape(3).copy(),
                        tag_ids=tuple(ids), reproj_px=err, coplanar=coplanar,
-                       ambiguous=ambiguous)
+                       ambiguous=ambiguous), ""
+
+    def estimate(self, gray: np.ndarray, roi=None) -> PenPose | None:
+        """Choose a reprojection-consistent, physically visible rigid-body pose."""
+        self.last_rejection = ""
+        self.last_ignored_ids = ()
+        self.last_inlier_indices = ()
+        self.last_track_roi = None
+
+        detect_start = time.perf_counter()
+        track_roi = self._projected_tracking_roi(gray.shape, roi)
+        use_fast_stage = (track_roi is not None) or (self.fast_thresh and not self.collect_rejected)
+        if use_fast_stage:
+            fast_roi = track_roi if track_roi is not None else roi
+            self.last_track_roi = track_roi
+            ids, quads = self._detect_with(gray, fast_roi, fast=self.fast_thresh)
+            self.last_detect_ms = (time.perf_counter() - detect_start) * 1000.0
+            self.last_detection = (ids, quads)
+            # Only accept the fast stage if it produces a valid multi-tag solve;
+            # otherwise fall back to full outer ROI + full 6-pass detector on the same frame!
+            if len(ids) >= self.min_tags:
+                pose, _ = self._solve_from_detections(ids, quads, allow_single_tag=False)
+                if pose is not None:
+                    if track_roi is not None:
+                        self.dynamic_roi_hits += 1
+                    return pose
+            if track_roi is not None:
+                self.dynamic_roi_fallbacks += 1
+            self.last_track_roi = None
+            ids, quads = self.detect(gray) if roi is None else self.detect(gray, roi)
+            self.last_detect_ms = (time.perf_counter() - detect_start) * 1000.0
+            self.last_detection = (ids, quads)
+        else:
+            ids, quads = self.detect(gray) if roi is None else self.detect(gray, roi)
+            self.last_detect_ms = (time.perf_counter() - detect_start) * 1000.0
+            # Keep every detection in this frame, including markers later rejected by
+            # PnP, so the preview can reuse them directly.
+            self.last_detection = (ids, quads)
+
+        pose, reason = self._solve_from_detections(ids, quads, allow_single_tag=True)
+        if pose is not None:
+            return pose
+        self.last_rejection = reason
+        self._missed += 1
+        if self._missed > 12:
+            self.reset()
+        return None
 
     def reset(self) -> None:
         """Drop the pose seed (call after a long gap in detections)."""
         self._last_rvec = self._last_tvec = None
         self._last_inlier_ids = ()
+        self.last_track_roi = None
         self._missed = 0
         self._single_tag_streak = 0
