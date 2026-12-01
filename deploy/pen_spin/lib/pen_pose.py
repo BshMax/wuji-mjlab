@@ -235,7 +235,7 @@ class PenPoseEstimator:
         if tw < 64 or th < 64:
             return None
         outer_area = max(1, (ox1 - ox0) * (oy1 - oy0))
-        if tw * th >= 0.75 * outer_area:
+        if tw * th >= 0.85 * outer_area:
             return None
         return (x0, y0, tw, th)
 
@@ -585,7 +585,18 @@ class PenPoseEstimator:
 
         detect_start = time.perf_counter()
         track_roi = self._projected_tracking_roi(gray.shape, roi)
-        use_fast_stage = (track_roi is not None) or (self.fast_thresh and not self.collect_rejected)
+        # Avoid running 3-pass + 6-pass (= 9 passes) on empty/idle frames when
+        # no pen is locked; use the two-stage fast path only when we have a
+        # tracking ROI or an active warm lock (_missed == 0).
+        use_fast_stage = (
+            (track_roi is not None)
+            or (
+                self.fast_thresh
+                and not self.collect_rejected
+                and self._last_rvec is not None
+                and self._missed == 0
+            )
+        )
         if use_fast_stage:
             fast_roi = track_roi if track_roi is not None else roi
             self.last_track_roi = track_roi
