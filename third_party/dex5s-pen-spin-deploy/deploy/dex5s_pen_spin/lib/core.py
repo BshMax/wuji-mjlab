@@ -71,6 +71,16 @@ class Bundle:
             raise ValueError("invalid bundle joint limits")
         if np.any(self.limits[:, 0] >= self.limits[:, 1]):
             raise ValueError("invalid bundle joint limit order")
+        self.joint_friction = None
+        if c.get("joint_friction"):
+            friction = c["joint_friction"]
+            static = finite_vector(friction["static"], 22, "static friction")
+            dynamic = finite_vector(friction["dynamic"], 22, "dynamic friction")
+            speed = float(friction["transition_speed"])
+            if (friction["model"] != "stribeck" or not np.isfinite(speed) or speed <= 0
+                    or np.any(dynamic < 0) or np.any(static < dynamic)):
+                raise ValueError("invalid identified joint friction")
+            self.joint_friction = static, dynamic, speed
         with np.load(self.directory / "reference.npz", allow_pickle=False) as data:
             self.references = {key: data[key].copy() for key in data.files}
         self.clip_ids = tuple(str(v) for v in self.references["clip_ids"])
@@ -134,9 +144,10 @@ class ResidualController:
 
     def target(self, reference, action):
         action = finite_vector(action, 22, "policy action")
-        if np.any(np.abs(action) > 1.00001):
-            raise ValueError("policy action outside tanh range")
         c = self.config
+        bound = c.get("action_bound", 1.0)
+        if bound is not None and np.any(np.abs(action) > bound + 1e-5):
+            raise ValueError(f"policy action outside allowed range [-{bound:g}, {bound:g}]")
         residual = np.clip(action * c["action_scale"], *c["residual_clip"])
         self.residual = c["ema_alpha"] * residual + (1 - c["ema_alpha"]) * self.residual
         self.last_action = action.copy()

@@ -77,7 +77,16 @@ class MujocoHandDriver:
 
     def send(self, target):
         self.data.ctrl[self.aids] = target
-        self.mj.mj_step(self.model, self.data, nstep=self.substeps)
+        if getattr(self.bundle, "joint_friction", None) is None:
+            self.mj.mj_step(self.model, self.data, nstep=self.substeps)
+        else:
+            static, dynamic, speed = self.bundle.joint_friction
+            for _ in range(self.substeps):
+                velocity = self.data.qvel[self.vids]
+                self.model.dof_frictionloss[self.vids] = (
+                    dynamic + (static - dynamic) * np.exp(-(velocity / speed) ** 2)
+                )
+                self.mj.mj_step(self.model, self.data)
         if self.viewer is not None:
             if not self.viewer.is_running():
                 raise KeyboardInterrupt
