@@ -227,7 +227,7 @@ def _rest_pose(args, limits, measured):
     return np.clip(v, *limits.T)
 
 
-def run(args):
+def run(args, *, residual_hook=None):
     bundle = Bundle(args.bundle)
     if args.list_clips:
         return {
@@ -247,6 +247,20 @@ def run(args):
         raise ValueError("--viewer is available with --backend mujoco")
     if args.backend == "real" and args.no_tracking_guard:
         raise ValueError("real DDS requires the pen tracking guard")
+    if residual_hook is None and getattr(args, "residual_ckpt", None):
+        from .residual_s3 import load_residual_hook
+
+        residual_hook = load_residual_hook(
+            args.residual_ckpt,
+            deterministic=True,
+            alpha_r=getattr(args, "residual_alpha", None),
+            device=str(getattr(args, "residual_device", "cpu") or "cpu"),
+        )
+    if residual_hook is not None and residual_hook.agent.obs_dim != bundle.observation_dim:
+        raise ValueError(
+            f"S3 residual checkpoint obs_dim ({residual_hook.agent.obs_dim}) != "
+            f"bundle observation_dim ({bundle.observation_dim})"
+        )
     policy = Policy(bundle, args.engine)
     ctrl_cfg = dict(bundle.config)
     ema_override = getattr(args, "ema_alpha", None)
@@ -309,6 +323,9 @@ def run(args):
     trace_clip = []
     trace_motor_bits = []
     trace_tau_est = []
+    trace_base_action = []
+    trace_residual_delta = []
+    residual_summary = None
     rest_pose = None
     failure = None
     run_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -498,6 +515,8 @@ def run(args):
             if clip_index_pos == 0:
                 run_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             hold_steps = int(round(args.hold_seconds / bundle.dt))
+            if residual_hook is not None:
+                residual_hook.on_clip_start(clip_id, first, end)
             pose_filter.reset()
             was_blind = False
             recover_left = 0
@@ -652,7 +671,24 @@ def run(args):
                         guard_bad = 0
                 publish_frame(state=phase, frame=frame, pos_err=position_error, axis_err=angle_error)
                 obs = bundle.observation(frame, q, dq_obs, pose, controller.last_action)
-                action = policy(obs)
+                base_action = policy(obs)
+                action = base_action
+                if residual_hook is not None:
+                    delta_action = residual_hook.step(
+                        obs=obs,
+                        base_action=base_action,
+                        frame=frame,
+                        phase=phase,
+                        pos_err=position_error,
+                        axis_err=angle_error,
+                        blind=pose_is_stale,
+                    )
+                    action = (base_action + delta_action).astype(np.float32)
+                    bound = bundle.config.get("action_bound", 1.0)
+                    if bound is not None:
+                        action = np.clip(action, -float(bound), float(bound)).astype(np.float32)
+                    trace_base_action.append(base_action)
+                    trace_residual_delta.append(action - base_action)
                 desired = controller.target(bundle.references["joint_pos"][frame], action)
                 if roll1_bias_val != 0.0:
                     desired = desired + roll1_comp
@@ -717,6 +753,11 @@ def run(args):
         finally:
             if receiver is not None:
                 receiver.close()
+        if residual_hook is not None:
+            residual_summary = residual_hook.on_episode_end(
+                failure=failure,
+                completed=(failure is None),
+            )
         if args.log:
             raw_path = Path(args.log)
             clip_short = bundle.clip_ids[clips[0]].split("/")[-1]
@@ -751,6 +792,9 @@ def run(args):
                 rows["motor_state_bits"] = np.asarray(trace_motor_bits, dtype=np.uint32)
             if len(trace_tau_est) == len(trace) and len(trace) > 0:
                 rows["tau_est"] = np.asarray(trace_tau_est, dtype=np.float32)
+            if len(trace_base_action) == len(trace) and len(trace) > 0:
+                rows["base_policy_action"] = np.asarray(trace_base_action, dtype=np.float32)
+                rows["residual_delta_action"] = np.asarray(trace_residual_delta, dtype=np.float32)
             np.savez_compressed(
                 path,
                 **rows,
@@ -768,7 +812,7 @@ def run(args):
             print(f"[play_real] saved log -> {path}", flush=True)
     if failure is not None:
         raise failure
-    return {
+    result = {
         "backend": args.backend,
         "clip": bundle.clip_ids[clips[0]],
         "clips": [bundle.clip_ids[c] for c in clips],
@@ -788,3 +832,6 @@ def run(args):
         "max_pose_stale_ticks": max_pose_stale_ticks,
         "stale_pred_ticks": stale_pred_ticks,
     }
+    if residual_summary is not None:
+        result["residual_s3"] = residual_summary
+    return result

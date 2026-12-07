@@ -109,6 +109,9 @@ def parser():
                    help="seconds to hold the flat rest pose before clip playback (joint-group runs)")
     p.add_argument("--wait-start", action="store_true", help="hold the start pose until 'c' is pressed ('b' aborts)")
     p.add_argument("--frame-endpoint", help="ZMQ PUB endpoint broadcasting current frame/errors for dex5s_mirror")
+    p.add_argument("--residual-ckpt", type=Path, help="optional RoboPSer-S3 latent residual checkpoint (.pt) applied on top of the frozen base policy")
+    p.add_argument("--residual-alpha", type=nonnegative, help="optional override for S3 post-decoder action residual scale alpha_r (0 disables residual)")
+    p.add_argument("--residual-device", choices=("auto", "cpu", "cuda"), default="cpu", help="torch device for S3 residual inference (default: cpu)")
     return p
 
 
