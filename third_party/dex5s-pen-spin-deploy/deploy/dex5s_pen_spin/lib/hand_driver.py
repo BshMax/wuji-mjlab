@@ -34,6 +34,9 @@ LARGE_MOTOR_JOINTS = {
 
 JOINT_SPACES = ("dex5s_mjcf", "dex5s_urdf")
 
+# Process-wide CycloneDDS ChannelFactory singleton guard (avoids Domain exhaustion in multi-rollout loops like S3).
+_DDS_FACTORY_KEY: tuple[int, str | None] | None = None
+
 
 def wire_mapping(joint_names, convention, joint_space="dex5s_mjcf"):
     """Map policy joints to DDS motors.
@@ -158,7 +161,15 @@ class Dex5SHandDriver:
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import HandCmd_, HandState_, MotorCmd_
 
         try:
-            ChannelFactoryInitialize(domain, interface)
+            global _DDS_FACTORY_KEY
+            dds_key = (int(domain), interface)
+            if _DDS_FACTORY_KEY is None:
+                ChannelFactoryInitialize(domain, interface)
+                _DDS_FACTORY_KEY = dds_key
+            elif _DDS_FACTORY_KEY != dds_key:
+                raise RuntimeError(
+                    f"DDS ChannelFactory already initialized for {_DDS_FACTORY_KEY}; cannot switch to {dds_key}"
+                )
             self.publisher = ChannelPublisher("rt/dex5/right/cmd", HandCmd_)
             self.subscriber = ChannelSubscriber("rt/dex5/right/state", HandState_)
             self.message = HandCmd_([MotorCmd_(1, 0.0, 0.0, 0.0, 0.0, 0.0, 0) for _ in range(22)], [0] * 4)
