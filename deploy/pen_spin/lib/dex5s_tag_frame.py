@@ -57,8 +57,9 @@ DEX5S_ROOT_IN_PALM_QUAT = quat_inv(DEX5S_PALM_IN_ROOT_QUAT)
 # offset (+7.8, -6.4, -2.1 mm), palm/MCP touch fit (+0.0, +9.0, -1.0 mm), and
 # +2.5 deg pitch around palm +X (+3.2 mm fingertip lift, zero float/penetration)
 # while keeping the MCP contact point invariant. Run dex5s_pose_bridge WITHOUT --pos-offset-mm.
-DEX5S_TAG_IN_PALM_POS = np.array([0.00943, -0.05093, 0.01599])
-DEX5S_TAG_IN_PALM_QUAT = np.array([0.70693851, 0.01542545, 0.01542545, -0.70693851])
+# Auto-calibrated via dex5s_auto_calibrate_tag.py (2026-12-07 12:00, 5 poses, RMS 5.42->0.65mm)
+DEX5S_TAG_IN_PALM_POS = np.array([-0.000146, -0.053139, 0.017642])
+DEX5S_TAG_IN_PALM_QUAT = np.array([0.70634563, 0.01283687, 0.03577241, -0.70684609])
 
 # Previous estimate derived from the hand2 jig CAD (before the real mount STEP
 # arrived), kept for comparison: tag normal +Z_palm, |d| = 51 mm.
