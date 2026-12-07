@@ -138,6 +138,18 @@ def _init_agent_and_replay(args, bundle: Bundle) -> tuple[LatentModulatorSAC, Ch
         raise SystemExit(f"S3 agent obs_dim ({agent.obs_dim}) != bundle observation_dim ({bundle.observation_dim})")
     if args.alpha_r is not None:
         agent.config.alpha_r = float(args.alpha_r)
+    if args.beta_r is not None:
+        agent.codec.beta_r = float(args.beta_r)
+    # Sync CLI learning rates onto loaded optimizers so --resume / --init-ckpt respects LR adjustments
+    agent.config.actor_lr = float(args.actor_lr)
+    agent.config.critic_lr = float(args.critic_lr)
+    agent.config.alpha_lr = float(args.alpha_lr)
+    for pg in agent.actor_opt.param_groups:
+        pg["lr"] = agent.config.actor_lr
+    for pg in agent.critic_opt.param_groups:
+        pg["lr"] = agent.config.critic_lr
+    for pg in agent.alpha_opt.param_groups:
+        pg["lr"] = agent.config.alpha_lr
     return agent, replay, state
 
 
