@@ -70,7 +70,7 @@ class TargetGuard:
         self.last = None
         self.interventions = 0
 
-    def reset(self, measured, tolerance=0.02):
+    def reset(self, measured, tolerance=0.30):
         measured = finite_vector(measured, 22, "takeover pose")
         if np.any(measured < self.limits[:, 0] - tolerance) or np.any(measured > self.limits[:, 1] + tolerance):
             bad = [i for i in range(22) if measured[i] < self.limits[i, 0] - tolerance

@@ -425,7 +425,7 @@ def run(args, *, residual_hook=None):
         else:
             driver = MockHandDriver(bundle, first)
         measured, _ = driver.read()
-        guard.reset(measured, getattr(args, "takeover_tolerance", 0.02))
+        guard.reset(measured, getattr(args, "takeover_tolerance", 0.30))
         rest_pose = _rest_pose(args, guard.limits, measured) if move_mask is not None else None
         if move_mask is not None:
             # Settle every joint into the flat rest pose first: a previous

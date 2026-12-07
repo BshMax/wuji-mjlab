@@ -90,8 +90,8 @@ def parser():
     p.add_argument("--other-max-tracking-lead", type=nonnegative, default=0.0,
                    help="optional lead clamp for thumb and distal/yaw joints (0 = unclamped so thumb_yaw1/index_yaw never starve)")
     p.add_argument("--start-joint-tolerance", type=positive, default=0.2)
-    p.add_argument("--takeover-tolerance", type=nonnegative, default=0.02,
-                   help="per-joint slack beyond limits allowed at takeover (rad)")
+    p.add_argument("--takeover-tolerance", type=nonnegative, default=0.30,
+                   help="per-joint slack beyond limits allowed at takeover (rad; default 0.30 absorbs relaxed end-stop slack)")
     p.add_argument("--max-position-error", type=positive, default=0.5)
     p.add_argument("--max-axis-error-deg", type=positive, default=150.0)
     p.add_argument("--guard-patience", type=int, default=15,
