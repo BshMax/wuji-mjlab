@@ -314,3 +314,217 @@ def test_control_run_with_residual_ckpt_mock_backend(tmp_path: Path):
         assert "base_policy_action" in d_s3.files
         assert "residual_delta_action" in d_s3.files
         assert np.all(d_s3["residual_delta_action"] == 0.0)
+
+
+def test_hold_phase_anti_jitter_smoothing(tmp_path: Path):
+    bundle_dir = DEPLOY_ROOT / "generated" / "deploy" / "dex5s-phys-fail-20k-no-c03"
+    if not bundle_dir.exists():
+        bundle_dir = DEPLOY_ROOT / "generated" / "deploy" / "dex5s-ctx1126-supermimic-t1-emf-u0800"
+    if not bundle_dir.exists():
+        pytest.skip("no deploy bundle present in workspace")
+
+    from deploy.dex5s_pen_spin.lib.control import run as control_run
+    from deploy.dex5s_pen_spin.scripts.play_real import parser as play_parser
+
+    p = play_parser()
+    raw_log = tmp_path / "raw_hold.npz"
+    smooth_log = tmp_path / "smooth_hold.npz"
+
+    # Unsmoothed hold (legacy behavior)
+    control_run(
+        p.parse_args(
+            [
+                "--bundle", str(bundle_dir),
+                "--backend", "mock",
+                "--engine", "onnx",
+                "--no-realtime",
+                "--hold-seconds", "1.0",
+                "--hold-ramp-seconds", "0",
+                "--hold-ema-alpha", "0",
+                "--hold-max-speed", "0",
+                "--steps", "70",
+                "--log", str(raw_log),
+            ]
+        )
+    )
+    # Default smoothed hold (1.0s ramp, ema 0.10, max speed 1.5 rad/s = 0.03 rad/tick)
+    control_run(
+        p.parse_args(
+            [
+                "--bundle", str(bundle_dir),
+                "--backend", "mock",
+                "--engine", "onnx",
+                "--no-realtime",
+                "--hold-seconds", "1.0",
+                "--hold-ramp-seconds", "1.0",
+                "--hold-ema-alpha", "0.10",
+                "--hold-max-speed", "1.5",
+                "--steps", "70",
+                "--log", str(smooth_log),
+            ]
+        )
+    )
+
+    with np.load(raw_log) as d_raw, np.load(smooth_log) as d_sm:
+        # Hold is first 50 ticks (1.0s at 50Hz); max per-tick step in hold must obey 1.5 * 0.02 = 0.03 rad
+        sm_hold_steps = np.abs(np.diff(d_sm["sent_target"][:50], axis=0))
+        assert float(sm_hold_steps.max()) <= 1.5 * 0.02 + 1e-5
+        # First hold tick action must be strongly damped compared to raw
+        assert float(np.linalg.norm(d_sm["policy_action"][0])) < 0.05 * float(np.linalg.norm(d_raw["policy_action"][0]) + 1e-6)
+
+
+def test_window_cem_envelope_basis_convergence_and_play_real_integration(tmp_path: Path):
+    from deploy.dex5s_pen_spin.lib.residual_cem import (
+        CEMResidualHook,
+        WindowCEMConfig,
+        WindowCEMOptimizer,
+        build_basis_from_codec,
+        build_basis_from_joints,
+        compute_window_envelope,
+        eval_window_delta,
+    )
+    from deploy.dex5s_pen_spin.lib.residual_s3 import load_residual_hook
+
+    # 1. Symmetric envelope is strict 0 outside [500, 610], smooth inside, symmetric at edges
+    assert compute_window_envelope(499, 500, 610, 10) == 0.0
+    assert compute_window_envelope(611, 500, 610, 10) == 0.0
+    e_in = compute_window_envelope(502, 500, 610, 10)
+    e_out = compute_window_envelope(608, 500, 610, 10)
+    assert 0.0 < e_in < 1.0
+    assert np.isclose(e_in, e_out, atol=1e-6)
+    assert compute_window_envelope(555, 500, 610, 10) == 1.0
+
+    # 2. Codec PCA basis extraction + joint preset basis
+    obs, chunks = _synthetic_action_dataset(n=128, obs_dim=20, chunk_len=8, action_dim=22, seed=5)
+    codec = StructuredResidualCodec(obs_dim=20, action_dim=22, chunk_len=8, latent_dim=8, mode="pca", ref_width=16)
+    codec.fit_dataset(obs, chunks, ref_epochs=3, device="cpu", verbose=False)
+    codec_path = codec.save(tmp_path / "pca_codec.pt")
+    basis_pca, labels_pca = build_basis_from_codec(codec_path, pca_dims=6)
+    assert basis_pca.shape == (6, 22)
+    assert len(labels_pca) == 6
+    assert np.allclose(np.linalg.norm(basis_pca, axis=-1), 1.0, atol=1e-5)
+
+    # 3. Antithetic pairing, monotonic convergence on noisy 6D quadratic, and strict std bounds
+    cfg = WindowCEMConfig(
+        active_frame_start=10,
+        active_frame_end=30,
+        ramp_ticks=4,
+        num_knots=1,
+        gen_size=6,
+        sigma_init=0.08,
+        sigma_min=0.025,
+        sigma_max=0.12,
+        clip_id="speed_0p6/clip_002",
+    )
+    opt = WindowCEMOptimizer(cfg, basis_pca, labels_pca)
+    rng = np.random.default_rng(123)
+    target_theta = np.array([[0.15, -0.12, 0.08, -0.10, 0.14, -0.06]], dtype=np.float32)
+
+    # First two candidates in a fresh batch must be exact antithetic mirrors around mean=0
+    c0 = opt.sample_candidate(rng)
+    c1 = opt.sample_candidate(rng)
+    assert np.allclose(c0 + c1, 2.0 * opt.mean, atol=1e-6)
+    opt._pending = []  # reset for clean 4-generation optimization test
+
+    init_err = float(np.linalg.norm(opt.mean - target_theta))
+    for _gen in range(4):
+        for _ in range(cfg.gen_size):
+            th = opt.sample_candidate(rng)
+            dist = float(np.linalg.norm(th - target_theta))
+            score = 250.0 - 400.0 * (dist**2) + float(rng.normal(0.0, 2.0))
+            opt.record_rollout(
+                theta=th,
+                score=score,
+                outcome="completed" if dist < 0.35 else "dropped",
+                survived_window=(dist < 0.40),
+                is_eval=False,
+                summary={"win_pos_err_cm": 1.2, "win_axis_err_deg": 10.0, "win_max_axis_err_deg": 25.0},
+            )
+        m = opt.update()
+        assert cfg.sigma_min - 1e-6 <= float(opt.std.min())
+        assert float(opt.std.max()) <= cfg.sigma_max + 1e-6
+        assert np.isfinite(m["elite_score_mean"])
+
+    final_err = float(np.linalg.norm(opt.mean - target_theta))
+    assert final_err < 0.65 * init_err
+
+    # 4. Pre-window drop classification, operator 'd' override, and clip mismatch gating
+    hook = CEMResidualHook(opt, theta=opt.mean, alpha_r=1.0, enforce_clip_match=True)
+    hook.on_clip_start("speed_0p6/clip_002", 100, 160)
+    for rel in range(8):  # drops at rel=7 < active_frame_start=10
+        d = hook.step(obs=obs[0], base_action=np.zeros(22, np.float32), frame=100 + rel, phase="play", pos_err=0.02, axis_err=10.0, blind=False)
+        assert np.all(d == 0.0)
+    pre_sum = hook.on_episode_end(failure=RuntimeError("aborted by 'b' key"), completed=False)
+    assert pre_sum["outcome"] == "pre_window_drop"
+
+    # Other clip must get strict zero residual even inside [10, 30]
+    hook.reset_episode()
+    hook.on_clip_start("speed_0p6/clip_005", 200, 260)
+    for rel in range(35):
+        d = hook.step(obs=obs[0], base_action=np.zeros(22, np.float32), frame=200 + rel, phase="play", pos_err=0.01, axis_err=5.0, blind=False)
+        assert np.all(d == 0.0)
+
+    # Operator 'd' override drops score dramatically
+    hook.reset_episode()
+    hook.on_clip_start("speed_0p6/clip_002", 100, 160)
+    for rel in range(55):
+        hook.step(obs=obs[0], base_action=np.zeros(22, np.float32), frame=100 + rel, phase="play", pos_err=0.01, axis_err=8.0, blind=False)
+    s_pass = hook.on_episode_end(failure=None, completed=True)
+    assert s_pass["outcome"] == "completed" and s_pass["survived_window"] is True
+    hook.override_outcome_dropped()
+    assert hook.outcome == "dropped" and hook.score < s_pass["score"] - 200.0
+
+    # 5. Save -> load_residual_hook dispatch -> control.run mock integration
+    bundle_dir = DEPLOY_ROOT / "generated" / "deploy" / "dex5s-phys-fail-20k-no-c03"
+    if not bundle_dir.exists():
+        bundle_dir = DEPLOY_ROOT / "generated" / "deploy" / "dex5s-ctx1126-supermimic-t1-emf-u0800"
+    if not bundle_dir.exists():
+        return
+
+    from deploy.dex5s_pen_spin.lib.control import run as control_run
+    from deploy.dex5s_pen_spin.lib.core import Bundle
+    from deploy.dex5s_pen_spin.scripts.play_real import parser as play_parser
+
+    bundle = Bundle(bundle_dir)
+    basis_j, labels_j = build_basis_from_joints(bundle.joint_names, "gap6")
+    assert basis_j.shape == (6, 22)
+    assert len(labels_j) == 6
+
+    cfg_mock = WindowCEMConfig(
+        active_frame_start=5,
+        active_frame_end=15,
+        ramp_ticks=3,
+        num_knots=1,
+        clip_id=bundle.clip_ids[0],
+    )
+    opt_mock = WindowCEMOptimizer(cfg_mock, basis_j, labels_j)
+    opt_mock.mean[:] = 0.12
+    ckpt_cem = opt_mock.save(tmp_path / "cem_best.pt", deploy_theta=opt_mock.mean)
+
+    loaded_hook = load_residual_hook(ckpt_cem)
+    assert isinstance(loaded_hook, CEMResidualHook)
+
+    out_log = tmp_path / "cem_mock.npz"
+    p = play_parser()
+    res = control_run(
+        p.parse_args(
+            [
+                "--bundle", str(bundle_dir),
+                "--backend", "mock",
+                "--engine", "onnx",
+                "--no-realtime",
+                "--hold-seconds", "0.1",
+                "--steps", "28",
+                "--residual-ckpt", str(ckpt_cem),
+                "--log", str(out_log),
+            ]
+        )
+    )
+    assert res["residual_s3"]["outcome"] == "completed"
+    with np.load(out_log) as d_cem:
+        rd = d_cem["residual_delta_action"]
+        # Hold (first 5 ticks) + play rel 0..4 (ticks 5..9) must be strict 0; play rel 5..15 nonzero; rel 16+ strict 0
+        assert np.all(rd[:10] == 0.0)
+        assert float(np.abs(rd[10:21]).max()) > 1e-3
+        assert np.all(rd[21:] == 0.0)
+

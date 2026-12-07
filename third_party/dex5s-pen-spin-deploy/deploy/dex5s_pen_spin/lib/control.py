@@ -256,11 +256,13 @@ def run(args, *, residual_hook=None):
             alpha_r=getattr(args, "residual_alpha", None),
             device=str(getattr(args, "residual_device", "cpu") or "cpu"),
         )
-    if residual_hook is not None and residual_hook.agent.obs_dim != bundle.observation_dim:
-        raise ValueError(
-            f"S3 residual checkpoint obs_dim ({residual_hook.agent.obs_dim}) != "
-            f"bundle observation_dim ({bundle.observation_dim})"
-        )
+    if residual_hook is not None:
+        hook_obs_dim = getattr(getattr(residual_hook, "agent", None), "obs_dim", None)
+        if hook_obs_dim is not None and hook_obs_dim != bundle.observation_dim:
+            raise ValueError(
+                f"S3 residual checkpoint obs_dim ({hook_obs_dim}) != "
+                f"bundle observation_dim ({bundle.observation_dim})"
+            )
     policy = Policy(bundle, args.engine)
     ctrl_cfg = dict(bundle.config)
     ema_override = getattr(args, "ema_alpha", None)
@@ -268,6 +270,14 @@ def run(args, *, residual_hook=None):
         if not (0.0 < float(ema_override) <= 1.0):
             raise ValueError("--ema-alpha must be in (0, 1]")
         ctrl_cfg["ema_alpha"] = float(ema_override)
+    play_ema_alpha = float(ctrl_cfg["ema_alpha"])
+    hold_ema_val = float(getattr(args, "hold_ema_alpha", 0.0) or 0.0)
+    if hold_ema_val > 1.0:
+        raise ValueError("--hold-ema-alpha must be in [0, 1]")
+    hold_ema_alpha = hold_ema_val if hold_ema_val > 0.0 else play_ema_alpha
+    hold_ramp_sec = float(getattr(args, "hold_ramp_seconds", 0.0) or 0.0)
+    hold_ramp_ticks = int(round(hold_ramp_sec / bundle.dt)) if hold_ramp_sec > 0.0 else 0
+    hold_max_speed = float(getattr(args, "hold_max_speed", 0.0) or 0.0)
     controller = ResidualController(ctrl_cfg)
     pose_filter = PoseOutlierFilter(
         max_jump_m=float(getattr(args, "max_pose_jump_m", 0.03)),
@@ -334,6 +344,8 @@ def run(args, *, residual_hook=None):
     blind_ticks = 0
     blind_since = None
     guard = TargetGuard(bundle, args.wire_convention or "legacy", args.max_target_speed)
+    play_guard_delta = float(guard.delta)
+    hold_guard_delta = (hold_max_speed * bundle.dt) if hold_max_speed > 0.0 else play_guard_delta
     realtime = not args.no_realtime
     frame_ctx = frame_pub = None
     if args.frame_endpoint:
@@ -673,22 +685,33 @@ def run(args, *, residual_hook=None):
                 obs = bundle.observation(frame, q, dq_obs, pose, controller.last_action)
                 base_action = policy(obs)
                 action = base_action
+                if phase == "hold":
+                    if hold_ramp_ticks > 0 and tick < hold_ramp_ticks:
+                        frac = float(tick + 1) / float(hold_ramp_ticks)
+                        ramp_gain = frac * frac * (3.0 - 2.0 * frac)
+                        action = (action * ramp_gain).astype(np.float32)
+                    controller.config["ema_alpha"] = hold_ema_alpha
+                    guard.delta = hold_guard_delta
+                else:
+                    controller.config["ema_alpha"] = play_ema_alpha
+                    guard.delta = play_guard_delta
                 if residual_hook is not None:
+                    eff_base = action
                     delta_action = residual_hook.step(
                         obs=obs,
-                        base_action=base_action,
+                        base_action=eff_base,
                         frame=frame,
                         phase=phase,
                         pos_err=position_error,
                         axis_err=angle_error,
                         blind=pose_is_stale,
                     )
-                    action = (base_action + delta_action).astype(np.float32)
+                    action = (eff_base + delta_action).astype(np.float32)
                     bound = bundle.config.get("action_bound", 1.0)
                     if bound is not None:
                         action = np.clip(action, -float(bound), float(bound)).astype(np.float32)
-                    trace_base_action.append(base_action)
-                    trace_residual_delta.append(action - base_action)
+                    trace_base_action.append(eff_base)
+                    trace_residual_delta.append(action - eff_base)
                 desired = controller.target(bundle.references["joint_pos"][frame], action)
                 if roll1_bias_val != 0.0:
                     desired = desired + roll1_comp

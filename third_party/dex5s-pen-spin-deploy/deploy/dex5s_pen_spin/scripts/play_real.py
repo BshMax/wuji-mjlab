@@ -38,6 +38,12 @@ def parser():
     p.add_argument("--steps", type=int, default=0, help="0: run the complete clip including initial hold")
     p.add_argument("--duration", type=nonnegative, default=0)
     p.add_argument("--hold-seconds", type=nonnegative, default=3.0)
+    p.add_argument("--hold-ramp-seconds", type=nonnegative, default=1.0,
+                   help="smoothly ramp closed-loop policy action 0->1 over first T seconds of hold (0 disables)")
+    p.add_argument("--hold-ema-alpha", type=nonnegative, default=0.10,
+                   help="gentler EMA alpha during hold to damp start placement jitter (0 uses normal --ema-alpha)")
+    p.add_argument("--hold-max-speed", type=nonnegative, default=1.5,
+                   help="target slew-rate cap (rad/s) during hold to prevent start spasms (0 uses --max-target-speed)")
     p.add_argument("--move-seconds", type=positive, default=3.0)
     p.add_argument("--no-realtime", action="store_true", help="mock/MuJoCo only")
     p.add_argument("--viewer", action="store_true", help="MuJoCo passive viewer")

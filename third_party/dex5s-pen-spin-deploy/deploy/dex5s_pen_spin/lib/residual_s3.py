@@ -1287,8 +1287,18 @@ def load_residual_hook(
     alpha_r: float | None = None,
     beta_r: float | None = None,
     device: str = "cpu",
-) -> S3ResidualHook:
-    """Convenience loader used by control.run when --residual-ckpt is passed."""
+):
+    """Convenience loader used by control.run when --residual-ckpt is passed.
+
+    Automatically dispatches between RoboPSer-S3 SAC checkpoints and narrow-window
+    low-dimensional CEM checkpoints by inspecting the saved ``schema`` field.
+    """
+    payload = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
+    schema = payload.get("schema")
+    if schema == "dex5s_robopser_cem:1":
+        from .residual_cem import load_cem_residual_hook
+
+        return load_cem_residual_hook(ckpt_path, alpha_r=alpha_r)
     agent, _ = LatentModulatorSAC.load(ckpt_path, device=device, load_optimizers=False)
     return S3ResidualHook(
         agent,
