@@ -627,16 +627,17 @@ def _build_mlp(in_dim: int, hidden_dims: tuple[int, ...], out_dim: int) -> nn.Se
 
 class _SquashedGaussianActor(nn.Module):
     LOG_STD_MIN = -5.0
-    LOG_STD_MAX = 2.0
 
     def __init__(
         self,
         state_dim: int,
         latent_dim: int,
         hidden_dims: tuple[int, ...] = (256, 256, 128),
-        init_log_std: float = -1.8,
+        init_log_std: float = -1.65,
+        log_std_max: float = -1.0,
     ):
         super().__init__()
+        self.log_std_max = float(log_std_max)
         layers: list[nn.Module] = []
         cur = state_dim
         for h in hidden_dims:
@@ -652,12 +653,12 @@ class _SquashedGaussianActor(nn.Module):
         nn.init.zeros_(self.mean_head.weight)
         nn.init.zeros_(self.mean_head.bias)
         nn.init.zeros_(self.log_std_head.weight)
-        nn.init.constant_(self.log_std_head.bias, float(init_log_std))
+        nn.init.constant_(self.log_std_head.bias, float(min(init_log_std, self.log_std_max)))
 
     def forward(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.trunk(state)
         mean = self.mean_head(h)
-        log_std = torch.clamp(self.log_std_head(h), self.LOG_STD_MIN, self.LOG_STD_MAX)
+        log_std = torch.clamp(self.log_std_head(h), self.LOG_STD_MIN, self.log_std_max)
         return mean, log_std
 
     def sample(self, state: torch.Tensor, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
@@ -690,18 +691,24 @@ class _TwinCritic(nn.Module):
 class SACConfig:
     hidden_dims: tuple[int, ...] = (256, 256, 128)
     init_log_std: float = -1.65
-    actor_lr: float = 3e-5
+    log_std_max: float = -1.0            # Prevents exploration entropy explosion / saturation
+    actor_lr: float = 5e-5
     critic_lr: float = 1e-4
-    alpha_lr: float = 3e-5
+    alpha_lr: float = 1e-4
+    critic_weight_decay: float = 1e-4    # Regularizes critic against small-buffer Q overestimation
+    zero_anchor_weight: float = 0.5      # Pulls actor mean toward 0 when Q evidence is weak
     gamma_chunk: float = 0.99
     tau: float = 0.005
-    reward_scale: float = 0.05
+    reward_scale: float = 0.02
     init_alpha: float = 0.01
     target_entropy_ratio: float = -0.25  # RoboPSer Table S17: H_target = -0.25 * d_z
     actor_update_freq: int = 3           # RoboPSer Table S18: actor + alpha every 3rd critic step
     grad_clip: float = 1.0
     alpha_r: float = 0.25                # Post-decoder action residual scale (RoboPSer Table S17)
     max_delta_action: float = 0.5        # Safety clamp in raw policy action units
+    active_frame_start: int = 0          # Clip-relative start frame where residual engages (0 = full clip)
+    active_frame_end: int = 0            # Clip-relative end frame (0 = until end of clip)
+    active_ramp_ticks: int = 8           # Smooth ramp-in ticks at active_frame_start
 
 
 class LatentModulatorSAC:
@@ -728,7 +735,11 @@ class LatentModulatorSAC:
 
         hidden = tuple(int(h) for h in self.config.hidden_dims)
         self.actor = _SquashedGaussianActor(
-            self.state_dim, self.latent_dim, hidden_dims=hidden, init_log_std=self.config.init_log_std
+            self.state_dim,
+            self.latent_dim,
+            hidden_dims=hidden,
+            init_log_std=self.config.init_log_std,
+            log_std_max=self.config.log_std_max,
         ).to(self.device)
         self.critic = _TwinCritic(self.state_dim, self.latent_dim, hidden_dims=hidden).to(self.device)
         self.critic_target = copy.deepcopy(self.critic).to(self.device)
@@ -744,7 +755,9 @@ class LatentModulatorSAC:
         )
 
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=self.config.actor_lr)
-        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=self.config.critic_lr)
+        self.critic_opt = torch.optim.AdamW(
+            self.critic.parameters(), lr=self.config.critic_lr, weight_decay=self.config.critic_weight_decay
+        )
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=self.config.alpha_lr)
         self.total_critic_updates = 0
         self.total_actor_updates = 0
@@ -881,6 +894,10 @@ class LatentModulatorSAC:
                 q1_pi, q2_pi = self.critic(state, pi_delta_z)
                 alpha_val = self.log_alpha.exp().detach()
                 actor_loss = (alpha_val * log_prob - torch.minimum(q1_pi, q2_pi)).mean()
+                if self.config.zero_anchor_weight > 0.0:
+                    mean_raw, _ = self.actor.forward(state)
+                    anchor_loss = torch.tanh(mean_raw).pow(2).mean()
+                    actor_loss = actor_loss + float(self.config.zero_anchor_weight) * anchor_loss
                 self.actor_opt.zero_grad(set_to_none=True)
                 actor_loss.backward()
                 nn.utils.clip_grad_norm_(self.actor.parameters(), self.config.grad_clip)
@@ -945,6 +962,8 @@ class LatentModulatorSAC:
         codec = StructuredResidualCodec.from_state(payload["codec"], device=device)
         cfg_dict = dict(payload["sac_config"])
         cfg_dict["hidden_dims"] = tuple(cfg_dict["hidden_dims"])
+        valid_fields = SACConfig.__dataclass_fields__.keys()
+        cfg_dict = {k: v for k, v in cfg_dict.items() if k in valid_fields}
         agent = cls(codec=codec, config=SACConfig(**cfg_dict), device=device)
         agent.actor.load_state_dict(payload["actor_state"])
         agent.critic.load_state_dict(payload["critic_state"])
@@ -972,9 +991,9 @@ class DenseRewardConfig:
     axis_weight: float = 2.0
     axis_scale_deg: float = 25.0
     blind_track_reward: float = 1.5
-    residual_l2_penalty: float = 0.15
-    drop_penalty: float = -15.0
-    completion_bonus: float = 20.0
+    residual_l2_penalty: float = 0.25
+    drop_penalty: float = -120.0
+    completion_bonus: float = 40.0
 
     def step_reward(
         self,
@@ -1051,11 +1070,14 @@ class S3ResidualHook:
     def reset_episode(self) -> None:
         self.transitions: list[ChunkTransition] = []
         self.play_ticks = 0
+        self.active_ticks = 0
         self.total_reward = 0.0
         self.delta_l2_sum = 0.0
         self.pos_errs: list[float] = []
         self.axis_errs: list[float] = []
         self.outcome = "incomplete"
+        self._clip_first = 0
+        self._clip_end = 0
         self._active_obs: np.ndarray | None = None
         self._active_z: np.ndarray | None = None
         self._active_delta_z: np.ndarray | None = None
@@ -1081,6 +1103,8 @@ class S3ResidualHook:
                 self._chunk_rewards.append(r_last)
                 self.total_reward += r_last
             self._finalize_chunk(next_obs=self._last_obs, done=False)
+        self._clip_first = int(first)
+        self._clip_end = int(end)
         self._active_obs = None
         self._active_z = None
         self._active_delta_z = None
@@ -1088,6 +1112,20 @@ class S3ResidualHook:
         self._active_idx = 0
         self._chunk_rewards = []
         self._last_delta = None
+
+    def _window_scale(self, frame: int) -> float:
+        """Return 0 outside [active_frame_start, active_frame_end], smooth ramp-in at start."""
+        start = int(self.agent.config.active_frame_start)
+        end = int(self.agent.config.active_frame_end)
+        rel = int(frame) - self._clip_first
+        if start > 0 and rel < start:
+            return 0.0
+        if end > 0 and rel > end:
+            return 0.0
+        ramp = int(self.agent.config.active_ramp_ticks)
+        if start > 0 and ramp > 1 and rel < start + ramp:
+            return float((rel - start + 1) / ramp)
+        return 1.0
 
     def _discounted_sum(self, rewards: list[float]) -> float:
         total = 0.0
@@ -1142,7 +1180,26 @@ class S3ResidualHook:
             self.pos_errs.append(float(pos_err))
             self.axis_errs.append(float(axis_err))
 
-        # Record causal reward from the previous play tick's action
+        self.play_ticks += 1
+        win_scale = self._window_scale(frame)
+        if win_scale <= 0.0:
+            # Outside the active frame window: flush any open chunk on window exit and output strict zero
+            if self._active_obs is not None:
+                if self._last_delta is not None:
+                    r_prev = self.reward_cfg.step_reward(pos_err, axis_err, blind, self._last_delta)
+                    self._chunk_rewards.append(r_prev)
+                    self.total_reward += r_prev
+                self._finalize_chunk(next_obs=obs_arr, done=False)
+                self._active_obs = None
+                self._active_z = None
+                self._active_delta_z = None
+                self._active_chunk = None
+                self._active_idx = 0
+                self._chunk_rewards = []
+                self._last_delta = None
+            return np.zeros(self.agent.codec.action_dim, dtype=np.float32)
+
+        # Record causal reward from the previous active tick's action
         if self._last_delta is not None and self._active_obs is not None:
             r_prev = self.reward_cfg.step_reward(pos_err, axis_err, blind, self._last_delta)
             self._chunk_rewards.append(r_prev)
@@ -1165,10 +1222,10 @@ class S3ResidualHook:
             self._active_idx = 0
             self._chunk_rewards = []
 
-        delta_action = self._active_chunk[self._active_idx].copy()
+        delta_action = (self._active_chunk[self._active_idx] * win_scale).astype(np.float32)
         self._active_idx += 1
         self._last_delta = delta_action
-        self.play_ticks += 1
+        self.active_ticks += 1
         self.delta_l2_sum += float(np.linalg.norm(delta_action))
         return delta_action
 
@@ -1214,11 +1271,12 @@ class S3ResidualHook:
         return {
             "outcome": self.outcome,
             "play_ticks": int(self.play_ticks),
+            "active_ticks": int(self.active_ticks),
             "num_chunks": len(self.transitions),
             "total_reward": float(self.total_reward),
             "mean_pos_err_cm": float(np.mean(self.pos_errs) * 100.0) if self.pos_errs else float("nan"),
             "mean_axis_err_deg": float(np.mean(self.axis_errs)) if self.axis_errs else float("nan"),
-            "mean_delta_l2": float(self.delta_l2_sum / max(1, self.play_ticks)),
+            "mean_delta_l2": float(self.delta_l2_sum / max(1, self.active_ticks)),
         }
 
 

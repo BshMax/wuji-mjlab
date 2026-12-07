@@ -224,6 +224,38 @@ def test_residual_hook_chunk_alignment_and_failure_classification():
     assert hw_summary["outcome"] == "hardware_fault"
     assert len(hook.transitions) == 0
 
+    # 5. Active frame window gating outputs strict 0 outside [start, end] and only collects inside window
+    win_agent = LatentModulatorSAC(
+        codec,
+        config=SACConfig(
+            hidden_dims=(16, 16),
+            log_std_max=-1.0,
+            active_frame_start=10,
+            active_frame_end=21,
+            active_ramp_ticks=4,
+        ),
+        device="cpu",
+    )
+    win_hook = S3ResidualHook(win_agent, deterministic=False, reward_config=DenseRewardConfig(), collect_transitions=True)
+    win_hook.on_clip_start("clip_win", 100, 130)
+    deltas = []
+    for rel in range(26):
+        d = win_hook.step(
+            obs=obs[rel],
+            base_action=np.zeros(22, np.float32),
+            frame=100 + rel,
+            phase="play",
+            pos_err=0.01,
+            axis_err=5.0,
+            blind=False,
+        )
+        deltas.append(d)
+    win_summary = win_hook.on_episode_end(failure=None, completed=True)
+    assert all(np.all(deltas[r] == 0.0) for r in range(10))
+    assert all(np.all(deltas[r] == 0.0) for r in range(22, 26))
+    assert win_summary["active_ticks"] == 12
+    assert [tr.chunk_steps for tr in win_hook.transitions] == [8, 4]
+
 
 def test_control_run_with_residual_ckpt_mock_backend(tmp_path: Path):
     bundle_dir = DEPLOY_ROOT / "generated" / "deploy" / "dex5s-ctx1126-supermimic-t1-emf-u0800"

@@ -58,20 +58,25 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--sim-replay", type=Path, help="optional sim ChunkReplayBuffer .pt for mixed sim+real SAC batches")
     g.add_argument("--sim-replay-ratio", type=float, default=0.25, help="fraction of each SAC batch sampled from --sim-replay (default: 0.25)")
     g.add_argument("--max-rollouts", type=int, default=0, help="stop after N valid rollouts (0 = interactive until quit)")
-    g.add_argument("--rollouts-per-update", type=int, default=2, help="run SAC update every K valid rollouts (default: 2)")
+    g.add_argument("--rollouts-per-update", type=int, default=3, help="run SAC update every K valid rollouts (default: 3)")
     g.add_argument("--min-replay-chunks", type=int, default=32, help="minimum real chunks before starting SAC updates (default: 32)")
     g.add_argument("--critic-only-rollouts", type=int, default=0, help="first N valid rollouts update critics only (actor stays at init)")
-    g.add_argument("--critic-updates", type=int, default=86, help="critic gradient steps per update phase (RoboPSer Table S18)")
+    g.add_argument("--critic-updates", type=int, default=40, help="critic gradient steps per update phase (default: 40, conservative anti-overfit)")
     g.add_argument("--batch-size", type=int, default=256)
     g.add_argument("--eval-every", type=int, default=5, help="run 1 deterministic eval rollout every N valid training rollouts (0 disables)")
     g.add_argument("--hidden-dims", type=int, nargs="+", default=[256, 256, 128])
     g.add_argument("--alpha-r", type=float, help="override post-decoder action residual scale alpha_r (default: ckpt or 0.25)")
     g.add_argument("--beta-r", type=float, help="override pre-decoder latent residual scale beta_r")
+    g.add_argument("--active-frames", type=int, nargs=2, metavar=("START", "END"),
+                   help="clip-relative frame window [START, END] where residual engages (0 outside window; saved into ckpt)")
+    g.add_argument("--zero-anchor-weight", type=float, default=0.5, help="conservative actor zero-anchor L2 weight (default: 0.5)")
+    g.add_argument("--log-std-max", type=float, default=-1.0, help="upper cap on actor log_std to prevent entropy blowup (default: -1.0)")
+    g.add_argument("--drop-penalty", type=float, default=-120.0, help="terminal drop penalty (default: -120.0)")
     g.add_argument("--max-delta-action", type=float, default=0.5)
     g.add_argument("--init-log-std", type=float, default=-1.65)
-    g.add_argument("--actor-lr", type=float, default=3e-5)
+    g.add_argument("--actor-lr", type=float, default=5e-5)
     g.add_argument("--critic-lr", type=float, default=1e-4)
-    g.add_argument("--alpha-lr", type=float, default=3e-5)
+    g.add_argument("--alpha-lr", type=float, default=1e-4)
     g.add_argument("--train-device", default="auto", help="torch device for SAC updates & inference (default: auto)")
     g.add_argument("--cooldown-minutes", type=float, default=30.0, help="thermal cooldown reminder interval on real hardware (0 disables)")
     g.add_argument("--non-interactive", action="store_true", help="skip operator prompts (for automated MuJoCo/mock runs)")
@@ -117,29 +122,53 @@ def _init_agent_and_replay(args, bundle: Bundle) -> tuple[LatentModulatorSAC, Ch
         )
     else:
         codec, _ = StructuredResidualCodec.load(args.codec, device=args.train_device)
+        if args.beta_r is not None:
+            codec.beta_r = float(args.beta_r)
+        af_start, af_end = (int(args.active_frames[0]), int(args.active_frames[1])) if args.active_frames else (0, 0)
         sac_cfg = SACConfig(
             hidden_dims=tuple(args.hidden_dims),
             init_log_std=args.init_log_std,
+            log_std_max=args.log_std_max,
             actor_lr=args.actor_lr,
             critic_lr=args.critic_lr,
             alpha_lr=args.alpha_lr,
+            zero_anchor_weight=args.zero_anchor_weight,
             alpha_r=(0.25 if args.alpha_r is None else float(args.alpha_r)),
             max_delta_action=args.max_delta_action,
+            active_frame_start=af_start,
+            active_frame_end=af_end,
         )
         agent = LatentModulatorSAC(codec=codec, config=sac_cfg, device=args.train_device)
         replay = ChunkReplayBuffer(agent.obs_dim, agent.latent_dim, capacity=100_000)
         print(
             f"[S3] Fresh zero-mean SAC initialized from codec {args.codec} "
-            f"(mode={codec.mode}, T_c={codec.chunk_len}, d_z={codec.latent_dim})",
+            f"(mode={codec.mode}, T_c={codec.chunk_len}, d_z={codec.latent_dim}, "
+            f"beta_r={codec.beta_r}, alpha_r={sac_cfg.alpha_r}, active_frames=[{af_start},{af_end}])",
             flush=True,
         )
 
     if agent.obs_dim != bundle.observation_dim:
         raise SystemExit(f"S3 agent obs_dim ({agent.obs_dim}) != bundle observation_dim ({bundle.observation_dim})")
+    if args.resume is not None and len(replay) > 0:
+        old_eff = float(agent.codec.beta_r) * float(agent.config.alpha_r)
+        new_beta = float(args.beta_r) if args.beta_r is not None else float(agent.codec.beta_r)
+        new_alpha = float(args.alpha_r) if args.alpha_r is not None else float(agent.config.alpha_r)
+        new_eff = new_beta * new_alpha
+        if old_eff > 0 and abs(new_eff - old_eff) / old_eff > 0.25:
+            raise SystemExit(
+                f"Refusing to --resume with >25% residual scale change (old beta*alpha={old_eff:.4f} vs new {new_eff:.4f}) "
+                "because existing replay.pt delta_z semantics would become invalid. Start a fresh --out-dir instead."
+            )
     if args.alpha_r is not None:
         agent.config.alpha_r = float(args.alpha_r)
     if args.beta_r is not None:
         agent.codec.beta_r = float(args.beta_r)
+    if args.active_frames is not None:
+        agent.config.active_frame_start = int(args.active_frames[0])
+        agent.config.active_frame_end = int(args.active_frames[1])
+    agent.config.zero_anchor_weight = float(args.zero_anchor_weight)
+    agent.config.log_std_max = float(args.log_std_max)
+    agent.actor.log_std_max = float(args.log_std_max)
     # Sync CLI learning rates onto loaded optimizers so --resume / --init-ckpt respects LR adjustments
     agent.config.actor_lr = float(args.actor_lr)
     agent.config.critic_lr = float(args.critic_lr)
@@ -192,7 +221,7 @@ def main() -> None:
             flush=True,
         )
 
-    reward_cfg = DenseRewardConfig()
+    reward_cfg = DenseRewardConfig(drop_penalty=float(args.drop_penalty))
     interactive = (not args.non_interactive) and (args.backend == "real")
     if args.non_interactive and args.max_rollouts <= 0:
         raise SystemExit("--non-interactive requires --max-rollouts > 0")
